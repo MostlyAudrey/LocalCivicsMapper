@@ -14,7 +14,7 @@ db = Db_conn()
 Row = Dict[str, Any]
 
 COMMANDS = {"CRAWL_NOW", "BACKFILL", "STOP_CRAWL", "CANCEL_PROCESSING", "SYNTHESIZE_BIOS", "REGENERATE_BIO",
-            "BURST", "STOP_BURST"}
+            "BURST", "STOP_BURST", "ADD_ARTICLES"}
 WORKER_STALE_SECONDS = 20
 
 
@@ -130,6 +130,17 @@ def acknowledge_alerts() -> int:
 
 def recent_commands(limit: int = 8) -> List[Row]:
     return db.fetch_all("SELECT * FROM TB_Worker_Command ORDER BY id DESC LIMIT %s", (limit,))
+
+
+def recent_add_commands(limit: int = 15) -> List[Row]:
+    """Recent admin "Add articles" requests with their per-link results (written by the worker)."""
+    return db.fetch_all(
+        """SELECT id, status, created_at, finished_at, result,
+                  jsonb_array_length(COALESCE(params->'urls', '[]'::jsonb)) AS n_urls,
+                  params ? 'pasted' AND params->'pasted' <> 'null'::jsonb AS has_pasted
+           FROM TB_Worker_Command WHERE command = 'ADD_ARTICLES' ORDER BY id DESC LIMIT %s""",
+        (limit,),
+    )
 
 
 def enqueue_command(command: str, params: Optional[Dict[str, Any]] = None) -> int:

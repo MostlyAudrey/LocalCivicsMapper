@@ -230,29 +230,30 @@ async def _store(
     backfill: bool,
     genre: Optional[str] = None,
     doc_meta: Optional[dict] = None,
-) -> None:
-    """Shared verify + dedup + insert path for HTML, WP-API articles and official records."""
+) -> Optional[int]:
+    """Shared verify + dedup + insert path for HTML, WP-API articles and official records.
+    Returns the new article id, or None when the article was not stored (the reason is counted in `stats`)."""
     cfg = source.get("scrape_config") or {}
     text = _strip_boilerplate(text, cfg.get("strip_after", []))
     if title and cfg.get("title_suffix_re"):
         title = re.sub(cfg["title_suffix_re"], "", title).strip()
     if len(text) < MIN_TEXT_CHARS:
         stats.too_short += 1
-        return
+        return None
     if published_at is None:
         if backfill:
             stats.no_date += 1
-            return
+            return None
     else:
         pd = published_at.date()
         if (since and pd < since) or (until and pd > until):
             stats.out_of_window += 1
-            return
+            return None
     content_hash = sha256_text(text)
     async with pool.connection() as conn:
         if await repo.hash_exists(conn, content_hash):
             stats.duplicate_content += 1
-            return
+            return None
         new_id = await repo.insert_article(
             conn, source_id=source["id"], url=url, title=(title or url).strip(), author=author,
             published_at=published_at, full_text=text, content_hash=content_hash,
@@ -260,6 +261,7 @@ async def _store(
         )
     if new_id:
         stats.inserted += 1
+    return new_id
 
 
 async def _crawl_civicclerk(
@@ -517,6 +519,133 @@ async def crawl_source(
         async with pool.connection() as conn:
             await repo.touch_source_crawled(conn, source["id"])
     return stats
+
+
+MANUAL_MAX_URLS = 100  # per admin request
+
+
+def match_source(url: str, sources: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The source whose site this URL is on (active or not), or None."""
+    host = _host(url)
+    return next((s for s in sources if host and host in source_hosts(s)), None)
+
+
+def _store_outcome(before: CrawlStats, after: CrawlStats) -> str:
+    """Why _store did not insert, from the counter it bumped."""
+    if after.too_short > before.too_short:
+        return (f"too little text (under {MIN_TEXT_CHARS} characters) - paywalled or not an article page? "
+                "Paste the text instead")
+    if after.duplicate_content > before.duplicate_content:
+        return "same text is already stored under another URL"
+    return "already stored"
+
+
+async def add_manual_articles(
+    pool: AsyncConnectionPool,
+    urls: List[str],
+    *,
+    source_id: Optional[int] = None,
+    pasted: Optional[Dict[str, Any]] = None,
+    progress: Optional[Callable[[str], None]] = None,
+) -> List[str]:
+    """Queue articles an admin picked by hand (admin "Add articles" page, ADD_ARTICLES command).
+
+    Each URL is fetched once through the polite client (robots.txt, Crawl-delay, >= 5 s spacing, 429 back-off),
+    extracted like a crawled page and stored PENDING under its source - matched by host, or `source_id` when
+    given. Inactive sources are fine: this is how a paper we don't crawl gets articles in. No date window and
+    no section filters apply (the admin chose these pages); triage still runs, so genre is classified.
+    `pasted` = {"url", "title", "text", "published_at" (YYYY-MM-DD, optional)}: text copied from the admin's
+    own browser (e.g. a subscriber-only page), stored without fetching anything.
+    Returns one result line per URL."""
+    report = progress or (lambda _msg: None)
+    lines: List[str] = []
+    async with pool.connection() as conn:
+        sources = await repo.list_sources(conn, None, active_only=False)
+    forced = next((s for s in sources if s["id"] == source_id), None) if source_id else None
+    if source_id and forced is None:
+        return [f"source #{source_id} not found"]
+
+    def source_for(url: str) -> Optional[Dict[str, Any]]:
+        return forced or match_source(url, sources)
+
+    if pasted:
+        url = (pasted.get("url") or "").strip()
+        src = source_for(url)
+        if src is None:
+            lines.append(f"{url}: no source matches this site - choose one")
+        else:
+            st = CrawlStats()
+            pub = parse_published_at(pasted.get("published_at"), (src.get("scrape_config") or {}).get("timezone", "UTC"))
+            async with pool.connection() as conn:
+                known = not await repo.filter_new_urls(conn, [url])
+            new_id = None if known else await _store(
+                pool, st, src, url=url, title=pasted.get("title"), author=pasted.get("author") or None,
+                published_at=pub, text=pasted.get("text") or "", since=None, until=None, backfill=False)
+            lines.append(f"{url}: queued as article #{new_id} ({src['name']}, pasted text)" if new_id else
+                         f"{url}: {'URL already stored' if known else _store_outcome(CrawlStats(), st)}")
+
+    # dedupe, keep order; group by site so each site gets one polite client (one request at a time)
+    seen: set = set()
+    by_source: Dict[int, List[str]] = {}
+    for raw in urls[:MANUAL_MAX_URLS]:
+        url = raw.strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        if urlsplit(url).scheme not in ("http", "https"):
+            lines.append(f"{url}: not an http(s) link")
+            continue
+        src = source_for(url)
+        if src is None:
+            lines.append(f"{url}: no source matches {_host(url)} - add the site under Sources, or choose a source")
+            continue
+        by_source.setdefault(src["id"], []).append(url)
+    if len(urls) > MANUAL_MAX_URLS:
+        lines.append(f"only the first {MANUAL_MAX_URLS} links were used")
+
+    for sid, group in by_source.items():
+        src = next(s for s in sources if s["id"] == sid)
+        cfg = src.get("scrape_config") or {}
+        async with pool.connection() as conn:
+            new_urls = set(await repo.filter_new_urls(conn, group))
+        for url in group:
+            if url not in new_urls:
+                lines.append(f"{url}: URL already stored")
+        todo = [u for u in group if u in new_urls]
+        if not todo:
+            continue
+        robots = _Robots()
+        delay = max(settings.CRAWL_DELAY_SECONDS, float(cfg.get("crawl_delay", 0)))
+        async with make_client(delay) as client:
+            await robots.allowed(client, todo[0])
+            client.raise_delay(robots.crawl_delay(todo[0]))
+            for i, url in enumerate(todo):
+                report(f"{src['name']}: fetching {i + 1}/{len(todo)}")
+                try:
+                    if not await robots.allowed(client, url):
+                        lines.append(f"{url}: robots.txt disallows this page for our crawler - not fetched")
+                        continue
+                    html = await fetch_html(client, url)
+                    data = await asyncio.to_thread(extract_article, html, url) or {}
+                    st = CrawlStats()
+                    new_id = await _store(
+                        pool, st, src, url=url, title=data.get("title"), author=data.get("author"),
+                        published_at=parse_published_at(data.get("date"), cfg.get("timezone", "UTC")),
+                        text=data.get("text") or "", since=None, until=None, backfill=False)
+                    lines.append(f"{url}: queued as article #{new_id} ({src['name']})" if new_id else
+                                 f"{url}: {_store_outcome(CrawlStats(), st)}")
+                except SourceThrottled as exc:
+                    lines.append(f"{url}: site asked us to slow down ({exc}) - stopped; "
+                                 f"{len(todo) - i - 1} more link(s) on this site not fetched, try again later")
+                    break
+                except httpx.HTTPStatusError as exc:
+                    code = exc.response.status_code
+                    hint = " (the site refused our crawler - paste the text instead)" if code in (401, 403) else ""
+                    lines.append(f"{url}: FAILED HTTP {code}{hint}")
+                except Exception as exc:  # noqa: BLE001 - one bad link must not stop the rest
+                    log.warning("manual add failed %s: %s", url, exc)
+                    lines.append(f"{url}: FAILED {type(exc).__name__}: {str(exc)[:200]}")
+    return lines
 
 
 HISTORY_METHODS = {"wp_api", "html", "auto", "civicclerk", "agendacenter", "pdf_links"}  # can page back in time themselves

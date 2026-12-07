@@ -980,3 +980,56 @@ async def test_weighting_blocks_opinion_alliances_and_reextract_replaces(pool):
         ev = await (await conn.execute(
             "SELECT provisional FROM TB_Event WHERE canonical_title='Bias test foreign policy debate'")).fetchone()
     assert ev["provisional"] is False
+
+
+@ASYNC
+async def test_add_manual_articles(pool, monkeypatch):
+    """Admin "Add articles": links on an inactive source are fetched politely and queued PENDING; robots.txt,
+    paywall-short pages, known URLs, unknown sites and pasted text each get their own result line."""
+    import httpx
+
+    from civic_tracker.crawler import polite, scraper
+
+    body = "<p>" + ("The council voted on the downtown parking plan after a long hearing. " * 12) + "</p>"
+    pages = {
+        "/news/story-a.html": f"<html><head><title>Parking plan approved</title></head><body><article>{body}</article></body></html>",
+        "/news/short.html": "<html><body><article><p>Subscribers only.</p></article></body></html>",
+    }
+    fetched = []
+
+    def handler(req: httpx.Request):
+        if req.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nDisallow: /private/\n")
+        fetched.append(req.url.path)
+        return httpx.Response(200, text=pages[req.url.path]) if req.url.path in pages else httpx.Response(404)
+
+    monkeypatch.setattr(scraper, "make_client", lambda delay=0: polite.PoliteClient(
+        delay=0, transport=httpx.MockTransport(handler)))
+    async with pool.connection() as conn:
+        src = await repo.add_source(conn, "Manual Gazette", "https://www.manual-gazette.example", is_active=False)
+        await repo.insert_article(conn, source_id=src["id"], url="https://www.manual-gazette.example/news/old.html",
+                                  title="Old", author=None, published_at=None, full_text="x " * 400,
+                                  content_hash="manual-old")
+    base = "https://www.manual-gazette.example"
+    lines = await scraper.add_manual_articles(pool, [
+        f"{base}/news/story-a.html", f"{base}/news/story-a.html", f"{base}/news/short.html",
+        f"{base}/private/x.html", f"{base}/news/old.html", f"{base}/news/gone.html",
+        "https://elsewhere.example/a.html", "ftp://nope",
+    ], pasted={"url": f"{base}/news/pasted.html", "title": "Pasted story", "text": body.replace("<p>", ""),
+               "published_at": "2026-11-30"})
+    text = "\n".join(lines)
+    assert "pasted.html: queued as article #" in text
+    assert "story-a.html: queued as article #" in text and text.count("story-a.html") == 1  # deduped
+    assert "short.html: too little text" in text
+    assert "x.html: robots.txt disallows" in text and "/private/x.html" not in fetched
+    assert "old.html: URL already stored" in text and "/news/old.html" not in fetched
+    assert "gone.html: FAILED" in text
+    assert "no source matches elsewhere.example" in text and "ftp://nope: not an http(s) link" in text
+    async with pool.connection() as conn:
+        rows = {r["url"]: r for r in await (await conn.execute(
+            "SELECT url, title, processing_status, published_at FROM TB_Article WHERE source_id=%s",
+            (src["id"],))).fetchall()}
+    assert rows[f"{base}/news/story-a.html"]["processing_status"] == "PENDING"
+    assert rows[f"{base}/news/pasted.html"]["title"] == "Pasted story"
+    assert rows[f"{base}/news/pasted.html"]["published_at"].date().isoformat() == "2026-11-30"
+    assert f"{base}/news/short.html" not in rows

@@ -626,12 +626,37 @@ class Worker:
                 self.sides_task = self._spawn(self._assign_sides(
                     cid, limit=int(p.get("limit") or 500), cap=p.get("max_spend_usd"),
                     event_id=p.get("event_id")))
+        elif c == "ADD_ARTICLES":
+            self._spawn(self._add_articles(cid, p))
         elif c == "SYNTHESIZE_BIOS":
             self._spawn(self._bios_now(cid, int(p.get("limit") or settings.BIO_BATCH_LIMIT)))
         elif c == "REGENERATE_BIO":
             self._spawn(self._bios_now(cid, 1, entity_id=int(p["entity_id"])))
         else:
             await self._finish(cid, "FAILED", f"unknown command {c}")
+
+    async def _add_articles(self, cid: int, p: dict) -> None:
+        """Admin-picked links (and pasted text): fetch politely and queue them as PENDING articles.
+        Links on a site the scheduled crawl also visits wait for a running crawl, so a site never gets two
+        clients at once; links on inactive sources (papers we don't crawl) go straight away."""
+        from civic_tracker.crawler.scraper import add_manual_articles, match_source
+
+        urls = [str(u) for u in (p.get("urls") or [])]
+        source_id = int(p["source_id"]) if p.get("source_id") else None
+        try:
+            async with self.pool.connection() as conn:
+                sources = await repo.list_sources(conn, None, active_only=False)
+            forced = next((s for s in sources if s["id"] == source_id), None)
+            hit = [forced] if forced else [match_source(u.strip(), sources) for u in urls]
+            crawled_site = any(s is not None and s["is_active"] for s in hit)
+            lock = self.crawl_lock if crawled_site else asyncio.Lock()
+            async with lock:
+                lines = await add_manual_articles(self.pool, urls, source_id=source_id, pasted=p.get("pasted"))
+            queued = sum(" queued as article #" in ln for ln in lines)
+            await self._finish(cid, "DONE", f"queued {queued} of {len(lines)}\n" + "\n".join(lines))
+        except Exception as exc:  # noqa: BLE001
+            log.exception("add-articles failed")
+            await self._finish(cid, "FAILED", f"{type(exc).__name__}: {exc}")
 
     async def _assign_sides(self, cid: int, *, limit: int, cap, event_id) -> None:
         """Backfill event sides on the API model (v2.0); stance rows and the article queue are untouched."""

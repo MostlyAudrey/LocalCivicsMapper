@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block title %}Add articles · Admin{% endblock %}
+{% block head %}{% if busy %}<meta http-equiv="refresh" content="10">{% endif %}{% endblock %}
+{% block content %}
+{% include "admin/_nav.html" %}
+<p class="mb-4 text-sm text-slate-500">
+  For papers we don't crawl (e.g. a source left inactive). Paste article links and the worker fetches each page
+  once, politely (robots.txt, at least 5 s between requests), and queues it like a crawled article. Triage still runs, so
+  non-local or non-news pages can be skipped; use <a class="text-blue-600 hover:underline" href="{{ url_for('admin.failures') }}">Failures → Process anyway</a> to keep them.
+  The processor works newest-published first, so older articles wait behind newer ones.
+</p>
+
+{% macro source_select() %}
+  <label class="block text-xs text-slate-600">Source
+    <select name="source_id" class="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-sm">
+      <option value="">Detect from the link's site</option>
+      {% for s in sources %}<option value="{{ s.id }}">{{ s.name }}{{ '' if s.is_active else ' (not crawled)' }}</option>{% endfor %}
+    </select>
+  </label>
+{% endmacro %}
+
+<div class="grid gap-6 lg:grid-cols-2">
+  <form method="post" class="space-y-3 rounded-xl border border-slate-200 bg-white p-4 text-sm">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <input type="hidden" name="mode" value="urls">
+    <h2 class="font-semibold">Add links</h2>
+    <label class="block text-xs text-slate-600">Article links, one per line (up to 100)
+      <textarea name="urls" rows="8" required placeholder="https://www.example-paper.com/news/some-story/article_….html"
+                class="mt-1 block w-full rounded-lg border border-slate-300 px-2 py-1.5 font-mono text-xs"></textarea>
+    </label>
+    {{ source_select() }}
+    <button class="rounded-lg bg-blue-700 px-3 py-1.5 text-white hover:bg-blue-800">Fetch &amp; queue</button>
+  </form>
+
+  <form method="post" class="space-y-3 rounded-xl border border-slate-200 bg-white p-4 text-sm">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <input type="hidden" name="mode" value="paste">
+    <h2 class="font-semibold">Paste an article</h2>
+    <p class="text-xs text-slate-500">If a link comes back "too little text" (e.g. subscriber-only), copy the story from your own browser.</p>
+    <label class="block text-xs text-slate-600">Link to the article
+      <input name="url" type="url" required class="mt-1 block w-full rounded-lg border border-slate-300 px-2 py-1.5"></label>
+    <label class="block text-xs text-slate-600">Headline
+      <input name="title" required class="mt-1 block w-full rounded-lg border border-slate-300 px-2 py-1.5"></label>
+    <div class="grid grid-cols-2 gap-3">
+      <label class="block text-xs text-slate-600">Published
+        <input name="published_at" type="date" class="mt-1 block w-full rounded-lg border border-slate-300 px-2 py-1.5"></label>
+      <label class="block text-xs text-slate-600">Byline (optional)
+        <input name="author" class="mt-1 block w-full rounded-lg border border-slate-300 px-2 py-1.5"></label>
+    </div>
+    <label class="block text-xs text-slate-600">Article text
+      <textarea name="text" rows="8" required class="mt-1 block w-full rounded-lg border border-slate-300 px-2 py-1.5"></textarea></label>
+    {{ source_select() }}
+    <button class="rounded-lg bg-blue-700 px-3 py-1.5 text-white hover:bg-blue-800">Queue article</button>
+  </form>
+</div>
+
+<h2 class="mb-2 mt-8 font-semibold">Recent requests{% if busy %} <span class="text-xs font-normal text-slate-500">(refreshing every 10 s)</span>{% endif %}</h2>
+<div class="space-y-2">
+{% for r in requests %}
+  <div class="rounded-lg border border-slate-200 bg-white p-3 text-sm">
+    <div class="flex flex-wrap items-center gap-3">
+      <span class="font-medium">#{{ r.id }}</span>
+      <span class="text-xs {{ {'DONE': 'text-emerald-700', 'FAILED': 'text-rose-700', 'RUNNING': 'text-blue-700'}.get(r.status, 'text-slate-500') }}">{{ r.status }}</span>
+      <span class="text-xs text-slate-500">{{ r.n_urls }} link{{ '' if r.n_urls == 1 else 's' }}{% if r.has_pasted %} + pasted text{% endif %} · {{ r.created_at|date('%b %-d %H:%M') }}</span>
+      {% if r.result %}<span class="text-xs text-slate-700">{{ r.result.splitlines()[0] }}</span>{% endif %}
+    </div>
+    {% if r.result and r.result.splitlines()|length > 1 %}
+      <pre class="mt-2 max-h-64 overflow-auto whitespace-pre-wrap rounded bg-slate-50 p-2 text-xs">{{ r.result.splitlines()[1:]|join('\n') }}</pre>
+    {% endif %}
+  </div>
+{% else %}
+  <p class="text-slate-500">Nothing added yet.</p>
+{% endfor %}
+</div>
+{% endblock %}

@@ -169,6 +169,35 @@ def crawl_source(source_id: int):
     return redirect(url_for("admin.sources"))
 
 
+# ---------------------------------------------------------------- add articles by hand
+@admin_bp.route("/articles/add", methods=["GET", "POST"])
+@admin_required
+def add_articles():
+    """Queue hand-picked links (or pasted text) for papers we don't crawl. The worker does the fetching."""
+    if request.method == "POST":
+        f = request.form
+        source_id = int(f["source_id"]) if f.get("source_id") else None
+        params: dict = {"source_id": source_id}
+        if f.get("mode") == "paste":
+            pasted = {k: (f.get(k) or "").strip() for k in ("url", "title", "author", "published_at", "text")}
+            if not (pasted["url"].startswith(("http://", "https://")) and pasted["title"] and pasted["text"]):
+                flash("Pasted article needs the page's link, a title and the text.", "error")
+                return redirect(url_for("admin.add_articles"))
+            params.update(urls=[], pasted=pasted)
+        else:
+            urls = [u.strip() for u in (f.get("urls") or "").split() if u.strip()]
+            if not urls:
+                flash("Paste at least one link.", "error")
+                return redirect(url_for("admin.add_articles"))
+            params["urls"] = urls
+        cid = db_admin.enqueue_command("ADD_ARTICLES", params)
+        flash(f"Queued for the worker (request #{cid}). Results appear below in a few seconds per link.", "ok")
+        return redirect(url_for("admin.add_articles"))
+    reqs = db_admin.recent_add_commands()
+    return render_template("admin/add_articles.html", sources=db_admin.list_sources(), requests=reqs,
+                           busy=any(r["status"] in ("QUEUED", "RUNNING") for r in reqs))
+
+
 # ---------------------------------------------------------------- failures
 @admin_bp.route("/failures", methods=["GET", "POST"])
 @admin_required

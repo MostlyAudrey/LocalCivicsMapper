@@ -36,6 +36,9 @@ mapping below. Everything else in the spec (pages, views, salience scoring, Stag
 - **Crawling must be gentle** (local papers): all crawler HTTP goes through `civic_tracker/crawler/polite.py`
   (one request at a time per site, ≥ 5 s apart or the site's `Crawl-delay`, honour `Retry-After`, stop a source
   after repeated 429s). Never bypass bot protection or change the User-Agent to look like a browser.
+- **Manual adds** (admin "Add articles", `ADD_ARTICLES` command → `crawler/scraper.add_manual_articles`): for papers
+  we don't crawl (source left inactive). The worker fetches each admin-given link once through the same polite
+  client (robots.txt honoured) or stores text the admin pasted; triage still runs.
 
 ## Codebase Organization (website)
 - `index.py`: Flask application entry point (`app`), registers blueprints and Jinja filters. Run with gunicorn.
