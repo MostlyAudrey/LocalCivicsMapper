@@ -724,6 +724,22 @@ async def get_scheduler_state(conn: AsyncConnection) -> Row:
     return row or {"is_enabled": True, "interval_hours": 6.0, "processor_enabled": True}
 
 
+async def get_web_settings(conn: AsyncConnection, keys: Sequence[str]) -> Dict[str, str]:
+    """Key/value rows from TB_Web_Settings (admin-editable; e.g. LLM / embedding endpoint overrides)."""
+    cur = await conn.execute("SELECT key, value FROM TB_Web_Settings WHERE key = ANY(%s)", (list(keys),))
+    return {r["key"]: r["value"] for r in await cur.fetchall()}
+
+
+async def set_web_setting(conn: AsyncConnection, key: str, value: str) -> None:
+    await conn.execute(
+        """
+        INSERT INTO TB_Web_Settings (key, value, updated_at) VALUES (%s, %s, NOW())
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+        """,
+        (key, value),
+    )
+
+
 _status_has_burst = True
 
 

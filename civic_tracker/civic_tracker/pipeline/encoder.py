@@ -64,6 +64,10 @@ def truncate_and_l2_normalize(vec: List[float], dim: int) -> List[float]:
 
 class LocalEncoderClient:
     def __init__(self) -> None:
+        self.reconfigure()
+
+    def reconfigure(self) -> None:
+        """(Re)read endpoint + model from settings; the worker calls this when the admin changes them."""
         self.client = AsyncOpenAI(base_url=settings.EMBED_BASE_URL, api_key=settings.EMBED_API_KEY)
         self.model = settings.EMBED_MODEL
         self.dim = settings.EMBED_DIM

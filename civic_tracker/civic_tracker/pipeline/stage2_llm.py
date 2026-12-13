@@ -263,6 +263,12 @@ def build_user_prompt(
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 
+def thinking_body(on: bool) -> dict:
+    """extra_body that switches reasoning on/off for the local model. DeepSeek's chat template reads
+    `thinking`, Qwen3's reads `enable_thinking`; templates ignore the key they don't know, so send both."""
+    return {"chat_template_kwargs": {"thinking": on, "enable_thinking": on}}
+
+
 def parse_extraction(content: str) -> ArticleExtractionResult:
     text = _THINK_RE.sub("", content or "").strip()
     if text.startswith("```"):
@@ -552,7 +558,7 @@ class DeepSeekExtractor:
         self.provider = provider
         self.response_format = response_format
         self.thinking = settings.LLM_THINKING if thinking is None else thinking
-        self.extra_body = ({"chat_template_kwargs": {"thinking": self.thinking}} if extra_body is None
+        self.extra_body = (thinking_body(self.thinking) if extra_body is None
                            else extra_body)
         self.max_tokens = max_tokens or settings.LLM_MAX_TOKENS
         self.price_in = price_in_per_m

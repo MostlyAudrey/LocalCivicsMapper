@@ -17,6 +17,7 @@ failed runs trigger the webhook alert. Long-lived processing runs are rotated ho
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import random
@@ -37,11 +38,16 @@ from civic_tracker.pipeline.orchestrator import Orchestrator, RunStats
 from civic_tracker.pipeline.stage1_nlp import Stage1Processor
 from civic_tracker.pipeline.stage2_llm import DeepSeekExtractor, TruncationFallbackExtractor
 from civic_tracker.pipeline.stage3_wiki import WikiBioWriter, eligible_dirty_entities, synthesize_entity
-from civic_tracker.pipeline.triage import Triage
+from civic_tracker.pipeline.triage import LLMClassifier, Triage
 
 log = logging.getLogger(__name__)
 
 HEARTBEAT_SECONDS = 2.0
+MODEL_SETTINGS_POLL_SECONDS = 10.0
+# Admin "Settings" overrides (TB_Web_Settings key -> settings attribute). Empty/absent = the .env value.
+MODEL_SETTING_KEYS = {"llm_base_url": "LLM_BASE_URL", "llm_model": "LLM_MODEL",
+                      "embed_base_url": "EMBED_BASE_URL", "embed_model": "EMBED_MODEL"}
+MODELS_IN_USE_KEY = "worker_models_in_use"  # written back by the worker so the admin page shows what it uses
 COMMAND_POLL_SECONDS = 2.0
 SCHEDULE_POLL_SECONDS = 15.0
 RUN_ROTATE_SECONDS = 3600.0
@@ -86,6 +92,8 @@ class Worker:
     def __init__(self, pool: AsyncConnectionPool, slots: int = settings.WORKER_SLOTS) -> None:
         self.pool = pool
         self.n_slots = max(1, slots)
+        # .env values, so clearing an admin override goes back to them
+        self.env_models = {attr: getattr(settings, attr) for attr in MODEL_SETTING_KEYS.values()}
         self.encoder = LocalEncoderClient()
         self.triage = Triage() if settings.TRIAGE_ENABLED else None  # shared by local + burst slots
         # local model; an output that hits max_tokens goes to the API model (daily cap) instead of a local retry
@@ -145,6 +153,10 @@ class Worker:
             self.schedule = dict(await repo.get_scheduler_state(conn))
         self.processor_enabled = bool(self.schedule.get("processor_enabled", True))  # honour a pause from the start
         log.info("startup recovery: released %d claims, closed %d orphaned runs, %d commands", released, runs, cmds)
+        try:
+            await self._sync_model_settings(force_report=True)
+        except Exception:  # noqa: BLE001 - fall back to .env; the poll loop retries
+            log.exception("could not read model settings; using .env values")
 
         # Warm the Stage 1 models in the BACKGROUND. Only article processing needs them; crawling, admin
         # commands and the heartbeat must not wait (on slow storage the torch/fastcoref imports alone can take
@@ -163,6 +175,7 @@ class Worker:
         tasks = [
             asyncio.create_task(warm(), name="warm-up"),
             asyncio.create_task(self._heartbeat_loop(), name="heartbeat"),
+            asyncio.create_task(self._model_settings_loop(), name="model-settings"),
             asyncio.create_task(self._command_loop(), name="commands"),
             asyncio.create_task(self._schedule_loop(), name="schedule"),
             asyncio.create_task(self._run_rotation_loop(), name="rotation"),
@@ -233,6 +246,44 @@ class Worker:
             except Exception:  # noqa: BLE001
                 log.exception("heartbeat failed")
             await asyncio.sleep(HEARTBEAT_SECONDS)
+
+    # ------------------------------------------------------------------ model endpoints (admin Settings)
+    async def _model_settings_loop(self) -> None:
+        while True:
+            await asyncio.sleep(MODEL_SETTINGS_POLL_SECONDS)
+            try:
+                await self._sync_model_settings()
+            except Exception:  # noqa: BLE001
+                log.exception("model settings check failed")
+
+    async def _sync_model_settings(self, force_report: bool = False) -> None:
+        """Apply the admin's LLM / embedding endpoint + model overrides. New requests use the new clients;
+        requests already in flight finish on the old ones."""
+        async with self.pool.connection() as conn:
+            stored = await repo.get_web_settings(conn, list(MODEL_SETTING_KEYS))
+        want = {attr: (stored.get(key) or "").strip() or self.env_models[attr]
+                for key, attr in MODEL_SETTING_KEYS.items()}
+        changed = {attr for attr, v in want.items() if getattr(settings, attr) != v}
+        for attr in changed:
+            log.info("model setting %s: %s -> %s", attr, getattr(settings, attr), want[attr])
+            setattr(settings, attr, want[attr])
+        if changed & {"LLM_BASE_URL", "LLM_MODEL"}:
+            primary = DeepSeekExtractor()
+            if isinstance(self.orch.extractor, TruncationFallbackExtractor):
+                self.orch.extractor.primary = primary
+            else:
+                self.orch.extractor = primary
+            self.bio_writer = WikiBioWriter()
+            if self.triage is not None:
+                self.triage.classifier = LLMClassifier()
+        if changed & {"EMBED_BASE_URL", "EMBED_MODEL"}:
+            self.encoder.reconfigure()  # shared with the orchestrator
+        if changed or force_report:
+            in_use = {"in_use": {k: getattr(settings, a) for k, a in MODEL_SETTING_KEYS.items()},
+                      "env_defaults": {k: self.env_models[a] for k, a in MODEL_SETTING_KEYS.items()},
+                      "applied_at": _now().isoformat(timespec="seconds")}
+            async with self.pool.connection() as conn:
+                await repo.set_web_setting(conn, MODELS_IN_USE_KEY, json.dumps(in_use))
 
     # ------------------------------------------------------------------ processor
     def _start_slots(self) -> None:

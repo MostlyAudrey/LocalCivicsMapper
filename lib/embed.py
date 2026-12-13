@@ -8,6 +8,8 @@ from typing import List
 import httpx
 from flask import current_app
 
+from lib import db_settings
+
 SEARCH_QUERY_INSTRUCTION = (
     "Given a policy issue, stance, or civic topic query, retrieve relevant public official "
     "actions, decisions, and verbatim statements."
@@ -16,10 +18,14 @@ SEARCH_QUERY_INSTRUCTION = (
 
 def embed_query(text: str) -> List[float]:
     cfg = current_app.config["WEB"]
+    # admin Settings overrides (same ones the worker uses) win over the .web file
+    over = db_settings.get_settings(("embed_base_url", "embed_model"))
+    base_url = (over.get("embed_base_url") or "").strip() or cfg["embed_base_url"]
+    model = (over.get("embed_model") or "").strip() or cfg["embed_model"]
     q = " ".join(text.strip().split())
-    payload = {"model": cfg["embed_model"], "input": [f"Instruct: {SEARCH_QUERY_INSTRUCTION}\nQuery: {q}"],
+    payload = {"model": model, "input": [f"Instruct: {SEARCH_QUERY_INSTRUCTION}\nQuery: {q}"],
                "encoding_format": "float"}
-    r = httpx.post(cfg["embed_base_url"].rstrip("/") + "/embeddings", json=payload, timeout=30,
+    r = httpx.post(base_url.rstrip("/") + "/embeddings", json=payload, timeout=30,
                    headers={"Authorization": f"Bearer {cfg.get('embed_api_key', 'local')}"})
     r.raise_for_status()
     vec = r.json()["data"][0]["embedding"][: int(cfg["embed_dim"])]

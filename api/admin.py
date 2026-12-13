@@ -9,7 +9,7 @@ from flask import Blueprint, abort, flash, jsonify, redirect, render_template, r
 from werkzeug.security import check_password_hash
 
 from api.wiki import _json_safe
-from lib import db_admin, db_metrics, db_settings
+from lib import db_admin, db_metrics, db_settings, llm_endpoints
 from lib.auth import admin_required, set_site_password
 
 admin_bp = Blueprint("admin", __name__, url_prefix="/admin")
@@ -333,6 +333,16 @@ def api_disputed(entity_id: int):
 def settings_page():
     from flask import current_app
 
+    if request.method == "POST" and request.form.get("form") == "models":
+        values = {k: request.form.get(k, "").strip() for k in db_settings.MODEL_KEYS}
+        bad = [k for k in ("llm_base_url", "embed_base_url") if values[k] and not llm_endpoints.valid_base_url(values[k])]
+        if bad:
+            flash("Endpoint URLs must look like http://192.168.1.10:8000/v1", "error")
+        else:
+            db_settings.save_model_settings(values)
+            flash("Model settings saved. The worker switches within ~10 seconds (articles already being "
+                  "processed finish on the old endpoint).", "ok")
+        return redirect(url_for("admin.settings_page"))
     if request.method == "POST":
         pw, pw2 = request.form.get("new_password", ""), request.form.get("confirm_password", "")
         admin_hash = current_app.config["WEB"].get("admin_password_hash")
@@ -346,4 +356,15 @@ def settings_page():
             set_site_password(pw)
             flash("Site password changed. Everyone signed in with the old password has been signed out.", "ok")
         return redirect(url_for("admin.settings_page"))
-    return render_template("admin/settings.html", site_password_set=db_settings.site_password_is_set())
+    models = db_settings.model_settings()
+    reported = db_settings.models_in_use() or {}
+    in_use = reported.get("in_use") or {}
+    env_defaults = dict(reported.get("env_defaults") or {})
+    web_cfg = current_app.config["WEB"]
+    env_defaults.setdefault("embed_base_url", web_cfg.get("embed_base_url"))
+    env_defaults.setdefault("embed_model", web_cfg.get("embed_model"))
+    probes = {k: llm_endpoints.served_models(models[k] or in_use.get(k) or env_defaults.get(k))
+              for k in ("llm_base_url", "embed_base_url")}
+    return render_template("admin/settings.html", site_password_set=db_settings.site_password_is_set(),
+                           models=models, in_use=in_use, env_defaults=env_defaults,
+                           applied_at=reported.get("applied_at"), probes=probes)

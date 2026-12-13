@@ -24,6 +24,7 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
 from civic_tracker.config import settings
+from civic_tracker.pipeline.stage2_llm import thinking_body
 
 log = logging.getLogger(__name__)
 
@@ -97,7 +98,7 @@ class LLMClassifier:
             temperature=0.0, max_tokens=200,
             response_format={"type": "json_schema",
                              "json_schema": {"name": "TriageLabel", "schema": self.schema, "strict": True}},
-            extra_body={"chat_template_kwargs": {"thinking": False}},
+            extra_body=thinking_body(False),
         )
         content = resp.choices[0].message.content or ""
         return TriageLabel.model_validate(json.loads(content[content.find("{"): content.rfind("}") + 1]))

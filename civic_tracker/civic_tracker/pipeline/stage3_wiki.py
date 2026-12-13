@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from civic_tracker.config import settings
+from civic_tracker.pipeline.stage2_llm import thinking_body
 from civic_tracker.pipeline.telemetry import llm_call_timer, usage_fields
 
 log = logging.getLogger(__name__)
@@ -278,7 +279,7 @@ class WikiBioWriter:
             max_tokens=settings.LLM_MAX_TOKENS if thinking else 2000,
             response_format={"type": "json_schema",
                              "json_schema": {"name": "WikiBioSynthesis", "schema": self.schema, "strict": True}},
-            extra_body={"chat_template_kwargs": {"thinking": thinking}},
+            extra_body=thinking_body(thinking),
         )
         from civic_tracker.pipeline.stage2_llm import _THINK_RE
         import json
