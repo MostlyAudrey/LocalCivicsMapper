@@ -94,6 +94,26 @@ def test_pdf_text_and_packet_split():
     assert "Attachment A" in rail["text"] and "Long Range" not in rail["text"]
 
 
+def test_packet_split_merges_repeated_cover_pages():
+    """2015-2018 packets repeat a report's cover page (or the whole report) back to back: one record, not N."""
+    cover = ("TO: THE HONORABLE MAYOR AND CITY COUNCIL\nDATE: January 16, 2018\nITEM #: {item}.\n"
+             "SUBJECT: {subject}\nRecommendation for Action: Staff recommends adopting the resolution.\n" + BODY)
+    fee = cover.format(item=4, subject="Quillfield Infrastructure Fee - Extend Urgency Resolution")
+    pages = [
+        fee + "\nCity of Woodland Page 23",
+        fee + "\nCity of Woodland Page 24",               # the same cover page again, new footer
+        "Background: the fee was adopted in 2004. " + BODY,
+        "RESOLUTION NO. ____ adopting the fee. " + BODY,
+        cover.format(item=5, subject="Quillfield Infrastructure Fee - Extend Urgency Resolution"),  # other item
+        cover.format(item=6, subject="Approval of Shelter Grant Application"),
+    ]
+    parts = cc.split_packet(pages)
+    assert [(p["start_page"], p["end_page"]) for p in parts] == [(1, 4), (5, 5), (6, 6)]
+    merged = parts[0]["text"]
+    assert merged.count("TO: THE HONORABLE MAYOR") == 1
+    assert "Background: the fee" in merged and "RESOLUTION NO." in merged
+
+
 def test_civicclerk_hosts_group_tenants_together():
     from civic_tracker.crawler.scraper import host_groups
 

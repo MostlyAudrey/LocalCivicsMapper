@@ -49,6 +49,8 @@ SUBJECT_RE = re.compile(r"SUBJECT:\s*(.+?)(?=\s*(?:RECOMMENDATION|Recommendation
                         re.IGNORECASE | re.DOTALL)
 RECOMMENDATION_RE = re.compile(r"RECOMMENDATION(?:\s+FOR\s+ACTION)?\s*:\s*(.+)", re.IGNORECASE | re.DOTALL)
 FILE_NO_RE = re.compile(r"File\s*#:\s*([\w-]+)")
+ITEM_NO_RE = re.compile(r"ITEM\s*#:\s*([\w.]+)", re.IGNORECASE)
+PAGE_FOOTER_RE = re.compile(r"\bPage\s+\d+\b")
 
 
 @dataclass
@@ -118,12 +120,21 @@ def join_pages(pages: List[str], max_chars: int = MAX_TEXT_CHARS) -> str:
     return text[:max_chars]
 
 
+def _page_key(text: str) -> str:
+    """Page text without the packet's running "Page N" footer, for spotting repeated pages."""
+    return re.sub(r"\s+", " ", PAGE_FOOTER_RE.sub(" ", text)).strip()
+
+
 def split_packet(pages: List[str]) -> List[Dict[str, Any]]:
     """Split an agenda packet into staff reports at their cover pages. Each report runs until the next cover
-    page (attachments included, scanned pages dropped)."""
+    page (attachments included, scanned pages dropped).
+
+    Older packets (2015-2018) often repeat a report's cover page, or the whole report, back to back. Adjacent
+    cover pages with the same subject and item number are one report: they are merged, and pages repeated
+    within it are kept once."""
     starts = [i for i, t in enumerate(pages)
               if t and REPORT_START.search(t[:700]) and "SUBJECT:" in t[:2000].upper()]
-    out = []
+    out: List[Dict[str, Any]] = []
     for n, s in enumerate(starts):
         end = starts[n + 1] if n + 1 < len(starts) else len(pages)
         head = pages[s][:2500]
@@ -134,8 +145,24 @@ def split_packet(pages: List[str]) -> List[Dict[str, Any]]:
         r = RECOMMENDATION_RE.search(seg[m.start():m.start() + 3000]) if m else None
         rec = re.sub(r"\s+", " ", r.group(1)).strip()[:1500] if r else ""
         fno = FILE_NO_RE.search(head[:600])
+        ino = ITEM_NO_RE.search(head[:600])
+        key = (subject.lower(), ino.group(1) if ino else None, fno.group(1) if fno else None)
+        if out and out[-1]["_key"] == key:
+            out[-1]["end_page"] = end
+            out[-1]["_pages"].extend(range(s, end))
+            continue
         out.append({"start_page": s + 1, "end_page": end, "subject": subject, "recommendation": rec,
-                    "file_no": fno.group(1) if fno else None, "text": join_pages(pages[s:end])})
+                    "file_no": fno.group(1) if fno else None, "_key": key, "_pages": list(range(s, end))})
+    for p in out:
+        seen, kept = set(), []
+        for i in p.pop("_pages"):
+            k = _page_key(pages[i]) if pages[i] else ""
+            if k and k in seen:
+                continue
+            seen.add(k)
+            kept.append(pages[i])
+        p["text"] = join_pages(kept)
+        del p["_key"]
     return out
 
 
