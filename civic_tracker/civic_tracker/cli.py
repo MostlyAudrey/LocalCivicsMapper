@@ -97,6 +97,53 @@ def source_add(
     console.print(f"[green]Source #{row['id']}[/green] {row['name']} → {row['base_url']}{state}")
 
 
+@app.command("import-records")
+def import_records(
+    folder: str = typer.Argument(..., help="Folder of PDF / Word files, e.g. a public-records release"),
+    release: str = typer.Option(..., help="Short id for this batch, used in the file links, e.g. davis-cpra-1"),
+    source_name: str = typer.Option(..., "--source", help="Records source to file them under (created inactive "
+                                    "if missing), e.g. 'Davis Planning Commission (records release)'"),
+    jurisdiction: str = typer.Option(..., help="City / county the records belong to, e.g. Davis"),
+    body: str = typer.Option(..., help="Body whose records these are, e.g. 'Planning Commission'"),
+    include_agendas: bool = typer.Option(False, "--include-agendas", help="Also import agendas."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be imported; store nothing."),
+) -> None:
+    """Import a folder of official records (minutes, staff reports) as PENDING official_record articles."""
+    import re
+    from pathlib import Path
+
+    from civic_tracker.crawler.records_import import import_folder
+
+    path = Path(folder)
+    if not path.is_dir():
+        raise typer.BadParameter(f"not a folder: {folder}")
+    slug = re.sub(r"[^a-z0-9]+", "-", source_name.lower()).strip("-")
+
+    async def go():
+        pool = await get_pool()
+        async with pool.connection() as conn:
+            sources = await repo.list_sources(conn, None, active_only=False)
+        source = next((s for s in sources if s["name"] == source_name), None)
+        if source is None and not dry_run:
+            async with pool.connection() as conn:
+                source = await repo.add_source(
+                    conn, source_name, f"records://{slug}", None, None,
+                    {"method": "records_import", "jurisdiction": jurisdiction, "timezone": "America/Los_Angeles"},
+                    False)
+            console.print(f"Created inactive source #{source['id']} {source_name}")
+        source = source or {"id": None, "name": source_name, "scrape_config": {"jurisdiction": jurisdiction}}
+        return await import_folder(pool, path, source, release=release, body=body,
+                                   include_agendas=include_agendas, dry_run=dry_run,
+                                   progress=lambda m: console.print(f"[dim]{m}[/dim]"))
+
+    lines = _run(go())
+    for line in lines:
+        console.print(line, markup=False, highlight=False)
+    n = sum(1 for line in lines if line.startswith(("queued", "import")))
+    console.print(f"[green]{n} {'would be imported' if dry_run else 'queued'}[/green], "
+                  f"{sum(1 for line in lines if line.startswith('skip'))} skipped")
+
+
 @app.command("source-list")
 def source_list() -> None:
     """List configured sources."""

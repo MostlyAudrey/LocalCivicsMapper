@@ -12,6 +12,18 @@ Row = Dict[str, Any]
 
 
 # ---------------------------------------------------------------- home
+def record_file(url: str) -> Optional[Row]:
+    """Original file of an imported official record (civic-tracker import-records), looked up by its wiki URL.
+    Only files the importer registered can be served."""
+    return db.fetch_one(
+        """
+        SELECT doc_meta->>'path' AS path, doc_meta->>'file' AS file FROM TB_Article
+        WHERE url = %s AND doc_meta->>'platform' = 'records_release'
+        """,
+        (url,),
+    )
+
+
 def recent_events(limit: int = 15) -> List[Row]:
     events = db.fetch_all(
         """

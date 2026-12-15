@@ -26,6 +26,21 @@ def _json_safe(v):
     return v
 
 
+@wiki_bp.route("/records/<path:rest>")
+@login_required
+def record_file(rest: str):
+    """Original PDF / Word file of an imported official record (the article's source link)."""
+    import os
+    from urllib.parse import quote
+
+    from flask import send_file
+
+    row = db_wiki.record_file("/records/" + "/".join(quote(p) for p in rest.split("/")))
+    if not row or not row["path"] or not os.path.isfile(row["path"]):
+        abort(404)
+    return send_file(row["path"], download_name=row["file"], conditional=True)
+
+
 @wiki_bp.route("/")
 @login_required
 def home():
