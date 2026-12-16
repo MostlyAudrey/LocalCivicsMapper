@@ -16,7 +16,10 @@ from typing import Callable, Dict, List, Optional
 
 from psycopg_pool import AsyncConnectionPool
 
-from civic_tracker.crawler.civicclerk import (MAX_TEXT_CHARS, _pages, api_base, join_pages, split_packet)
+import httpx
+
+from civic_tracker.crawler.civicclerk import (MAX_TEXT_CHARS, _pages, api_base, flatten_items, join_pages,
+                                              split_packet, staff_report)
 from civic_tracker.crawler.polite import SourceThrottled
 from civic_tracker.crawler.scraper import _Robots, make_client, sha256_text
 
@@ -87,7 +90,18 @@ class _Fetcher:
                 return join_pages(await self._pdf(
                     f"{api_base(tenant)}/Meetings/GetMeetingFileStream(fileId={m['minutes_file_id']},plainText=false)"))
             if kind == "staff_report":
-                return join_pages(await self._pdf(m["report_url"]))
+                try:
+                    return join_pages(await self._pdf(m["report_url"]))
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code != 404:
+                        raise
+                # the report was re-uploaded since we crawled it: look its current link up on the agenda
+                r = await self.client.get(f"{api_base(tenant)}/Meetings/{m['agenda_id']}")
+                r.raise_for_status()
+                for it in flatten_items(r.json().get("items")):
+                    if it.get("id") == m["item_id"] and (rep := staff_report(it)):
+                        return join_pages(await self._pdf(rep["pdfMediaFullPath"]))
+                raise LookupError(f"item {m['item_id']} has no staff report on agenda {m['agenda_id']}")
             if kind == "packet_staff_report":
                 pkt = f"{api_base(tenant)}/Meetings/GetMeetingFileStream(fileId={m['packet_file_id']},plainText=false)"
                 if pkt not in self._packets:
@@ -95,6 +109,12 @@ class _Fetcher:
                 key = art["url"].rsplit("#packet-", 1)[1].split("-", 1)[1]
                 for p in self._packets[pkt]:
                     if (p["file_no"] or f"p{p['start_page']}") == key:
+                        return p["text"]
+                # Packets split before repeated cover pages were merged start reports at other pages: find the
+                # report by its body instead.
+                for p in self._packets[pkt]:
+                    probe = p["text"][:PROBE_CHARS]
+                    if probe and probe in art["full_text"]:
                         return p["text"]
                 raise LookupError(f"report {key} not found in packet {m['packet_file_id']}")
         raise ValueError(f"don't know how to re-read {plat}/{kind}")
