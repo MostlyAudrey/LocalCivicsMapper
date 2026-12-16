@@ -25,7 +25,7 @@ from psycopg_pool import AsyncConnectionPool
 
 from civic_tracker.config import settings
 from civic_tracker.db import repositories as repo
-from civic_tracker.pipeline import telemetry
+from civic_tracker.pipeline import sections, telemetry
 from civic_tracker.pipeline.encoder import Encoder, LocalEncoderClient
 from civic_tracker.pipeline.jurisdiction import infer_jurisdiction
 from civic_tracker.pipeline.resolver import resolve_article
@@ -128,6 +128,19 @@ class Orchestrator:
             step("TRIAGE")
             if not await self._triage(art, stats):
                 return "SKIPPED"
+            # which Yolo city the article is about: places bare "Planning Commission" etc. (prompt + resolver)
+            src_cfg = (await self._source(art["source_id"])).get("scrape_config") or {} if art.get("source_id") else {}
+            jurisdiction = infer_jurisdiction(art.get("title") or "", art.get("full_text") or "",
+                                              src_cfg.get("jurisdiction"))
+            # roll-call votes are recorded ONLY from official minutes (never from news)
+            record_kind = (art.get("doc_meta") or {}).get("kind") if art.get("genre") == "official_record" else None
+            if len(art.get("full_text") or "") > sections.SECTION_THRESHOLD_CHARS:
+                out = await self._extract_sections(art, stats, step, timings, jurisdiction, record_kind)
+                if out is None:
+                    return "SKIPPED"
+                result, quote_text = out
+                return await self._resolve_and_finish(art, stats, step, timings, result, quote_text, jurisdiction,
+                                                      record_kind, replace_existing)
             bundle = art.get("evidence_bundle")
             candidates = list(art.get("candidate_entities") or [])
 
@@ -163,63 +176,13 @@ class Orchestrator:
                 await telemetry.record_llm_call(self.pool, kind="STAGE2_EXTRACT", timer=timer, meta=meta,
                                                 status=status, error=error, article_id=_aid, input_chars=_chars)
 
-            # which Yolo city the article is about: places bare "Planning Commission" etc. (prompt + resolver)
-            src_cfg = (await self._source(art["source_id"])).get("scrape_config") or {} if art.get("source_id") else {}
-            jurisdiction = infer_jurisdiction(art.get("title") or "", art.get("full_text") or "",
-                                              src_cfg.get("jurisdiction"))
-            # roll-call votes are recorded ONLY from official minutes (never from news)
-            record_kind = (art.get("doc_meta") or {}).get("kind") if art.get("genre") == "official_record" else None
             t0 = time.monotonic()
             result = await self.extractor.extract(art["title"], art["published_at"], candidates, bundle,
                                                   on_call=on_call, genre=art.get("genre"), jurisdiction=jurisdiction,
                                                   record_kind=record_kind)
             timings["llm_ms"] = int((time.monotonic() - t0) * 1000)
-            result, bad = sanitize_result(result)
-            if bad:
-                log.warning("article %s: dropped %d malformed affiliations/involvements", aid, bad)
-            if not result.events:
-                # Out-of-scope article (sports, arts, listings): don't harvest stray affiliations.
-                result.affiliations = []
-            result, dropped = enforce_verbatim_quotes(result, art["full_text"])
-            if dropped:
-                log.info("article %s: dropped %d non-verbatim quotes", aid, dropped)
-
-            step("RESOLVE")
-            t0 = time.monotonic()
-            # Concurrent resolves (local slots + burst slots) touch shared TB_Entity/TB_Event rows and can
-            # deadlock; Postgres aborts one side. The transaction is all-or-nothing, so just retry it.
-            for attempt in range(RESOLVE_RETRIES):
-                try:
-                    async with self.pool.connection() as conn:
-                        async with conn.transaction():
-                            if replace_existing:
-                                await repo.clear_article_extraction(conn, aid)
-                            summary = await resolve_article(
-                                conn, self.encoder, article_id=aid, published_at=art["published_at"],
-                                result=result, genre=art.get("genre"), jurisdiction=jurisdiction,
-                                allow_votes=record_kind == "minutes", text=art.get("full_text"),
-                                minutes_body=(art.get("doc_meta") or {}).get("body") if record_kind else None,
-                            )
-                            if replace_existing:
-                                gone = await repo.delete_orphans(conn)
-                                if any(gone.values()):
-                                    stats.note(f"#{aid}: removed {gone['events']} unsupported event(s), "
-                                               f"{gone['entities']} orphaned entit(y/ies)")
-                            await repo.set_article_status(conn, aid, "PROCESSED")
-                    break
-                except (psycopg.errors.DeadlockDetected, psycopg.errors.SerializationFailure):
-                    if attempt == RESOLVE_RETRIES - 1:
-                        raise
-                    log.warning("article %s: resolve deadlocked, retrying (%d/%d)", aid, attempt + 1, RESOLVE_RETRIES)
-                    await asyncio.sleep(random.uniform(0.5, 2.0) * (attempt + 1))
-            timings["resolve_ms"] = int((time.monotonic() - t0) * 1000)
-            await telemetry.record_stage_timings(self.pool, aid, **timings)
-            stats.processed += 1
-            stats.events_created += summary.events_created
-            stats.events_merged += summary.events_merged
-            stats.note(f"OK #{aid}: {len(summary.entity_ids)} entities, {len(summary.event_ids)} events "
-                       f"({summary.events_merged} merged): {title}")
-            return "PROCESSED"
+            return await self._resolve_and_finish(art, stats, step, timings, result, art["full_text"], jurisdiction,
+                                                  record_kind, replace_existing)
         except asyncio.CancelledError:
             try:
                 async with self.pool.connection() as conn:
@@ -242,6 +205,129 @@ class Orchestrator:
             except Exception:  # pragma: no cover
                 log.exception("could not mark article %s FAILED", aid)
             return "FAILED"
+
+    async def _extract_sections(self, art: dict, stats: RunStats, step: Callable[[str], None], timings: Dict,
+                                jurisdiction: Optional[str], record_kind: Optional[str]):
+        """Stage 1 + Stage 2 section by section for a long document (pipeline/sections.py). Returns (merged
+        result, text of the processed sections for the quote check), or None when no section names anyone."""
+        aid, text, title = art["id"], art["full_text"], (art.get("title") or "")[:80]
+        secs = sections.sections(text)
+        chosen, skipped = sections.select(secs)
+        if skipped:
+            stats.note((f"#{aid}: {len(text):,} chars in {len(secs)} sections, processing {len(chosen)}; skipped: "
+                        + "; ".join(f"{s.index + 1} {s.label} ({s.value})" for s in skipped))[:500])
+        # Stage 1 output of an earlier attempt (one marked part per chosen section) is reused
+        stored = (sections.split_marked(art.get("evidence_bundle") or "")
+                  if art.get("prev_status", "PENDING") != "PENDING" else None)
+        parts: list = []  # (section, bundle, candidates)
+        if stored is not None and [lbl for lbl, _ in stored] == [s.label for s in chosen]:
+            cands = list(art.get("candidate_entities") or [])
+            parts = [(s, b, sections.candidates_in(cands, b)) for s, (_lbl, b) in zip(chosen, stored)]
+        else:
+            t0 = time.monotonic()
+            resolved: list = []
+            all_cands: list = []
+            for n, sec in enumerate(chosen, 1):
+                step(f"STAGE1 {n}/{len(chosen)}")
+                s1 = await self.stage1.aprocess(sec.text)
+                resolved.append((sec.label, s1.resolved_text))
+                all_cands += [c for c in s1.candidate_entities if c not in all_cands]
+                parts.append((sec, s1.evidence_bundle, s1.candidate_entities))
+            [art_emb] = await self.encoder.embed([f"{art['title']}\n{text[:LEAD_CHARS]}"], task="ARTICLE_CLUSTER")
+            empty = not any(b for _s, b, _c in parts)
+            async with self.pool.connection() as conn:
+                async with conn.transaction():
+                    await repo.save_stage1(
+                        conn, aid, resolved_text=sections.join_marked(resolved),
+                        evidence_bundle=sections.join_marked([(s.label, b) for s, b, _c in parts]),
+                        candidate_entities=all_cands, status="SKIPPED" if empty else "IN_PROGRESS")
+                    await repo.set_article_embedding(conn, aid, art_emb)
+            timings["stage1_ms"] = int((time.monotonic() - t0) * 1000)
+            if empty:
+                await telemetry.record_stage_timings(self.pool, aid, **timings)
+                stats.skipped += 1
+                stats.note(f"SKIPPED #{aid} (no entities): {title}")
+                return None
+
+        preamble = text[:sections.PREAMBLE_CHARS]
+        work = [(s, b, c) for s, b, c in parts if b]
+        results: list = []
+        titles: list = []
+        t0 = time.monotonic()
+        for n, (sec, bundle, cands) in enumerate(work, 1):
+            step(f"STAGE2_LLM {n}/{len(work)}")
+
+            async def on_call(timer, meta, status, error, _aid=aid, _chars=len(bundle)):
+                await telemetry.record_llm_call(self.pool, kind="STAGE2_EXTRACT", timer=timer, meta=meta,
+                                                status=status, error=error, article_id=_aid, input_chars=_chars)
+
+            # sections run in order: each one is told the event titles found so far, so the same item keeps
+            # one title and merges
+            res = await self.extractor.extract(
+                art["title"], art["published_at"], cands, bundle, on_call=on_call, genre=art.get("genre"),
+                jurisdiction=jurisdiction, record_kind=record_kind,
+                section=sections.section_context(sec, n, len(work), preamble, titles))
+            results.append(res)
+            titles += [e.canonical_title for e in res.events if e.canonical_title not in titles]
+        timings["llm_ms"] = int((time.monotonic() - t0) * 1000)
+        result = sections.merge_results(results)
+        stats.note(f"#{aid}: {len(work)} sections -> {sum(len(r.events) for r in results)} events, "
+                   f"{len(result.events)} after merging")
+        return result, "\n".join(s.text for s in chosen)
+
+    async def _resolve_and_finish(self, art: dict, stats: RunStats, step: Callable[[str], None], timings: Dict,
+                                  result, quote_text: str, jurisdiction: Optional[str], record_kind: Optional[str],
+                                  replace_existing: bool) -> str:
+        """Clean the extraction, check quotes against `quote_text`, resolve it and mark the article PROCESSED."""
+        aid, title = art["id"], (art.get("title") or "")[:80]
+        result, bad = sanitize_result(result)
+        if bad:
+            log.warning("article %s: dropped %d malformed affiliations/involvements", aid, bad)
+        if not result.events:
+            # Out-of-scope article (sports, arts, listings): don't harvest stray affiliations.
+            result.affiliations = []
+        result, dropped = enforce_verbatim_quotes(result, quote_text)
+        if dropped:
+            log.info("article %s: dropped %d non-verbatim quotes", aid, dropped)
+
+        step("RESOLVE")
+        t0 = time.monotonic()
+        # Concurrent resolves (local slots + burst slots) touch shared TB_Entity/TB_Event rows and can
+        # deadlock; Postgres aborts one side. The transaction is all-or-nothing, so just retry it.
+        for attempt in range(RESOLVE_RETRIES):
+            try:
+                async with self.pool.connection() as conn:
+                    async with conn.transaction():
+                        # a requeued article (e.g. a record re-read in full) replaces its earlier extraction
+                        replace = replace_existing or await repo.article_has_extraction(conn, aid)
+                        if replace:
+                            await repo.clear_article_extraction(conn, aid)
+                        summary = await resolve_article(
+                            conn, self.encoder, article_id=aid, published_at=art["published_at"],
+                            result=result, genre=art.get("genre"), jurisdiction=jurisdiction,
+                            allow_votes=record_kind == "minutes", text=art.get("full_text"),
+                            minutes_body=(art.get("doc_meta") or {}).get("body") if record_kind else None,
+                        )
+                        if replace:
+                            gone = await repo.delete_orphans(conn)
+                            if any(gone.values()):
+                                stats.note(f"#{aid}: removed {gone['events']} unsupported event(s), "
+                                           f"{gone['entities']} orphaned entit(y/ies)")
+                        await repo.set_article_status(conn, aid, "PROCESSED")
+                break
+            except (psycopg.errors.DeadlockDetected, psycopg.errors.SerializationFailure):
+                if attempt == RESOLVE_RETRIES - 1:
+                    raise
+                log.warning("article %s: resolve deadlocked, retrying (%d/%d)", aid, attempt + 1, RESOLVE_RETRIES)
+                await asyncio.sleep(random.uniform(0.5, 2.0) * (attempt + 1))
+        timings["resolve_ms"] = int((time.monotonic() - t0) * 1000)
+        await telemetry.record_stage_timings(self.pool, aid, **timings)
+        stats.processed += 1
+        stats.events_created += summary.events_created
+        stats.events_merged += summary.events_merged
+        stats.note(f"OK #{aid}: {len(summary.entity_ids)} entities, {len(summary.event_ids)} events "
+                   f"({summary.events_merged} merged): {title}")
+        return "PROCESSED"
 
     async def slot_loop(
         self,

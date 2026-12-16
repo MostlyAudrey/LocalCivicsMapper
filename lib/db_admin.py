@@ -132,6 +132,102 @@ def recent_commands(limit: int = 8) -> List[Row]:
     return db.fetch_all("SELECT * FROM TB_Worker_Command ORDER BY id DESC LIMIT %s", (limit,))
 
 
+# ---------------------------------------------------------------- manually added documents
+# Documents that didn't come from a scheduled crawl: records releases (civic-tracker import-records) and the
+# admin "Add articles" page. Add-articles documents are tagged doc_meta.manual.command_id; older ones are found
+# through the "queued as article #N" lines the worker wrote into the command's result.
+_MANUAL_DOCS_SQL = """
+WITH added AS (
+    SELECT c.id AS command_id, (m[1])::int AS article_id
+    FROM TB_Worker_Command c, regexp_matches(COALESCE(c.result, ''), 'queued as article #([0-9]+)', 'g') AS m
+    WHERE c.command = 'ADD_ARTICLES' AND c.id = ANY(%(cmds)s)
+    UNION
+    SELECT (doc_meta->'manual'->>'command_id')::int, id FROM TB_Article
+    WHERE doc_meta->'manual'->>'command_id' = ANY(%(cmd_texts)s)
+),
+docs AS (
+    SELECT 'add:' || command_id AS batch, article_id FROM added
+    UNION ALL
+    SELECT 'release:' || (doc_meta->>'release'), id FROM TB_Article WHERE doc_meta->>'platform' = 'records_release'
+)
+SELECT d.batch, a.id, a.title, a.url, a.processing_status AS status, a.genre, a.published_at, a.scraped_at,
+       a.skip_reason, length(a.full_text) AS chars, s.name AS source_name,
+       a.doc_meta->>'kind' AS kind, a.doc_meta->>'body' AS body, a.doc_meta->>'release' AS release,
+       a.doc_meta->'manual'->>'how' AS how,
+       CASE WHEN a.processing_status = 'FAILED' THEN right(a.error_log, 300) END AS error,
+       (SELECT COUNT(*) FROM TB_Article_Event ae WHERE ae.article_id = a.id) AS events,
+       (SELECT MIN(ae.event_id) FROM TB_Article_Event ae WHERE ae.article_id = a.id) AS first_event_id
+FROM docs d JOIN TB_Article a ON a.id = d.article_id LEFT JOIN TB_Sources s ON s.id = a.source_id
+ORDER BY a.published_at DESC NULLS LAST, a.id DESC
+"""
+LONG_DOC_CHARS = 45_000  # mirrors civic_tracker pipeline/sections.py SECTION_THRESHOLD_CHARS
+
+
+def _slot_stages(worker: Optional[Row]) -> Dict[int, str]:
+    """article id -> current stage, from the worker's local and burst slots."""
+    out: Dict[int, str] = {}
+    if not worker:
+        return out
+    burst = worker.get("burst") or {}
+    for slot in list(worker.get("slots") or []) + list((burst.get("slots") if isinstance(burst, dict) else None) or []):
+        if isinstance(slot, dict) and slot.get("article_id"):
+            out[int(slot["article_id"])] = slot.get("stage") or ""
+    return out
+
+
+def manual_documents(batch_limit: int = 20, worker: Optional[Row] = None) -> List[Row]:
+    """Batches of hand-added documents (newest first) with per-document processing state."""
+    cmds = recent_add_commands(batch_limit)
+    ids = [c["id"] for c in cmds]
+    rows = db.fetch_all(_MANUAL_DOCS_SQL, {"cmds": ids, "cmd_texts": [str(i) for i in ids]})
+    stages = _slot_stages(worker)
+    batches: Dict[str, Row] = {}
+    for c in cmds:
+        problems = [ln for ln in (c.get("result") or "").splitlines()
+                    if ln.strip() and "queued as article #" not in ln]
+        what = []
+        if c["n_urls"]:
+            what.append(f"{c['n_urls']} link{'s' if c['n_urls'] != 1 else ''}")
+        if c["has_pasted"]:
+            what.append("pasted text")
+        batches[f"add:{c['id']}"] = {
+            "key": f"add:{c['id']}", "kind": "add", "title": f"Add articles #{c['id']}",
+            "subtitle": " + ".join(what), "when": c["created_at"], "command_status": c["status"],
+            "problems": problems[:20], "docs": []}
+    for r in rows:
+        b = batches.get(r["batch"])
+        if b is None:
+            if not r["batch"].startswith("release:"):
+                continue
+            b = batches[r["batch"]] = {
+                "key": r["batch"], "kind": "release", "title": f"Records release {r['release']}",
+                "subtitle": " · ".join(x for x in (r["source_name"], r["body"]) if x), "when": r["scraped_at"],
+                "command_status": None, "problems": [], "docs": []}
+        if r["scraped_at"] and b["kind"] == "release" and (b["when"] is None or r["scraped_at"] < b["when"]):
+            b["when"] = r["scraped_at"]
+        r["stage"] = stages.get(r["id"]) if r["status"] == "IN_PROGRESS" else None
+        r["long"] = (r["chars"] or 0) > LONG_DOC_CHARS
+        r["is_file"] = (r["url"] or "").startswith("/records/")
+        b["docs"].append(r)
+    out = sorted(batches.values(), key=lambda b: b["when"] or 0, reverse=True)
+    for b in out:
+        st = [d["status"] for d in b["docs"]]
+        b["counts"] = {
+            "total": len(st),
+            "queued": sum(s in ("PENDING", "STAGE1_DONE") for s in st),
+            "in_progress": st.count("IN_PROGRESS"),
+            "processed": st.count("PROCESSED"),
+            "skipped": st.count("SKIPPED"),
+            "failed": st.count("FAILED"),
+        }
+        c = b["counts"]
+        b["done"] = c["processed"] + c["skipped"] + c["failed"]
+        b["pct"] = round(100 * b["done"] / c["total"]) if c["total"] else 0
+        b["events"] = sum(d["events"] or 0 for d in b["docs"])
+        b["finished"] = c["total"] > 0 and c["queued"] == 0 and c["in_progress"] == 0
+    return out
+
+
 def recent_add_commands(limit: int = 15) -> List[Row]:
     """Recent admin "Add articles" requests with their per-link results (written by the worker)."""
     return db.fetch_all(

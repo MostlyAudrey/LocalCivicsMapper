@@ -227,3 +227,82 @@ const admin_burst_template = `
 {{/if}}
 `;
 const admin_burst_compiled = Handlebars.compile(admin_burst_template);
+
+// Manually added documents (records releases + "Add articles"), from /admin/api/manual (polled every 10 s).
+const admin_manual_template = `
+{{#unless batches.length}}
+  <p class="text-sm text-slate-500">Nothing added by hand yet.</p>
+{{/unless}}
+<div class="divide-y divide-slate-100">
+{{#each batches}}
+  <details class="manual-batch py-2" data-key="{{key}}" {{#if open}}open{{/if}}>
+    <summary class="flex cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1">
+      <span class="text-slate-400">▸</span>
+      <span class="font-medium">{{title}}</span>
+      <span class="text-xs text-slate-500">{{subtitle}} · {{fmtDateTime when}}</span>
+      {{#if (eq command_status "QUEUED")}}<span class="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600">waiting for worker</span>{{/if}}
+      {{#if (eq command_status "RUNNING")}}<span class="animate-pulse rounded-full bg-amber-100 px-2 py-0.5 text-xs text-amber-800">fetching</span>{{/if}}
+      <span class="ml-auto flex items-center gap-2 text-xs tabular-nums">
+        {{#if counts.total}}
+          {{#if finished}}<span class="rounded-full bg-emerald-50 px-2 py-0.5 text-emerald-700 ring-1 ring-emerald-200">done</span>{{/if}}
+          <span>{{done}}/{{counts.total}} documents</span>
+          {{#if counts.in_progress}}<span class="text-blue-700">{{counts.in_progress}} in progress</span>{{/if}}
+          {{#if counts.queued}}<span class="text-slate-500">{{counts.queued}} queued</span>{{/if}}
+          {{#if counts.failed}}<span class="text-rose-600">{{counts.failed}} failed</span>{{/if}}
+          {{#if counts.skipped}}<span class="text-slate-500">{{counts.skipped}} skipped</span>{{/if}}
+          <span class="text-slate-500">· {{events}} event{{plural events}}</span>
+        {{else}}
+          <span class="text-slate-500">no documents queued</span>
+        {{/if}}
+      </span>
+      {{#if counts.total}}
+      <div class="h-1.5 w-full rounded-full bg-slate-100" role="progressbar" aria-valuenow="{{done}}" aria-valuemax="{{counts.total}}">
+        <div class="h-1.5 rounded-full {{#if finished}}bg-emerald-500{{else}}bg-blue-600{{/if}}" style="width: {{pct}}%"></div>
+      </div>
+      {{/if}}
+    </summary>
+    {{#if problems.length}}
+      <ul class="mt-2 space-y-0.5 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900">
+        {{#each problems}}<li class="break-all">{{this}}</li>{{/each}}
+      </ul>
+    {{/if}}
+    {{#if docs.length}}
+    <div class="mt-2 max-h-96 overflow-auto">
+      <table class="w-full text-xs">
+        <thead class="sticky top-0 bg-white text-left text-slate-500">
+          <tr><th class="py-1 pr-2">#</th><th class="pr-2">Document</th><th class="pr-2">Date</th><th class="pr-2">Status</th><th class="pr-2 text-right">Events</th></tr>
+        </thead>
+        <tbody>
+        {{#each docs}}
+          <tr class="border-t border-slate-100 align-top">
+            <td class="py-1 pr-2 text-slate-400">{{id}}</td>
+            <td class="pr-2">
+              <a class="text-slate-800 hover:text-blue-700 hover:underline" href="{{url}}" {{#unless is_file}}rel="noopener" target="_blank"{{/unless}}>{{title}}</a>
+              {{#if kind}}<span class="ml-1 text-slate-400">{{underscoreToSpace kind}}</span>{{/if}}
+              {{#if how}}<span class="ml-1 text-slate-400">{{how}}</span>{{/if}}
+              {{#if long}}<span class="ml-1 rounded bg-slate-100 px-1 text-slate-500" title="{{chars}} characters: processed in sections">long</span>{{/if}}
+              {{#if error}}<div class="mt-0.5 break-all font-mono text-rose-700">{{error}}</div>{{/if}}
+              {{#if skip_reason}}<div class="mt-0.5 text-slate-500">skipped: {{skip_reason}}</div>{{/if}}
+            </td>
+            <td class="whitespace-nowrap pr-2 text-slate-500">{{fmtDate published_at}}</td>
+            <td class="whitespace-nowrap pr-2">
+              {{#if (eq status "PROCESSED")}}<span class="text-emerald-700">processed</span>
+              {{else if (eq status "IN_PROGRESS")}}<span class="rounded bg-blue-50 px-1.5 py-0.5 font-mono text-blue-700">{{#if stage}}{{stage}}{{else}}in progress{{/if}}</span>
+              {{else if (eq status "FAILED")}}<span class="text-rose-600">failed</span>
+              {{else if (eq status "SKIPPED")}}<span class="text-slate-500">skipped</span>
+              {{else}}<span class="text-slate-500">queued</span>{{/if}}
+            </td>
+            <td class="pr-2 text-right tabular-nums">
+              {{#if first_event_id}}<a class="text-blue-700 hover:underline" href="/wiki/event/{{first_event_id}}">{{events}}</a>{{else}}{{events}}{{/if}}
+            </td>
+          </tr>
+        {{/each}}
+        </tbody>
+      </table>
+    </div>
+    {{/if}}
+  </details>
+{{/each}}
+</div>
+`;
+const admin_manual_compiled = Handlebars.compile(admin_manual_template);

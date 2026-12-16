@@ -65,7 +65,7 @@ a = app.test_client()
 page = a.get("/admin/login").get_data(as_text=True)
 assert "Incorrect" in a.post("/admin/login", data={"password": "viewer-test-pw", "_csrf": csrf_of(page)}).get_data(as_text=True)
 assert a.post("/admin/login", data={"password": "admin-test-pw", "_csrf": csrf_of(page)}).status_code == 302
-for url in ["/admin", "/admin/api/status", "/admin/sources", "/admin/failures", "/admin/entities/merge",
+for url in ["/admin", "/admin/api/status", "/admin/api/manual", "/admin/sources", "/admin/failures", "/admin/entities/merge",
             "/admin/settings", "/admin/api/entities?q=dav", f"/wiki/entity/{eid}", "/"]:
     ok(a, url, "ADMIN ")
 st = a.get("/admin/api/status").get_json()

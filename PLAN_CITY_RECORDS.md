@@ -42,7 +42,7 @@ manual-documents page.
    - `GET /v1/Meetings/{agendaId}` -> agenda items + attachments.
    - One `TB_Article` per **agenda item with a staff report**: title = "Woodland City Council, 2026-11-05:
      Conditional Use Permit for ...", `published_at` = meeting date, url = stable item URL on the portal, text =
-     item text + staff-report PDF text (pypdf; text PDFs only; cap ~40k chars).
+     item text + staff-report PDF text (pypdf; text PDFs only; full text; long documents are processed in sections - pipeline/sections.py).
    - Skip routine items: minutes approval, warrants/claims, proclamations, "receive and file" (title rules).
      Plans, maps and redlines are not downloaded.
 2. **Genre `official_record`**: bypasses the LLM triage (the source *is* local civic news), genre weight 1.0,

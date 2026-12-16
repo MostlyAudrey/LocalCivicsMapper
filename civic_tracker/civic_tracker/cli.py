@@ -97,6 +97,33 @@ def source_add(
     console.print(f"[green]Source #{row['id']}[/green] {row['name']} → {row['base_url']}{state}")
 
 
+@app.command("reload-long")
+def reload_long(
+    platform: Optional[str] = typer.Option(None, help="Only this records platform, e.g. records_release"),
+    article_id: Optional[list[int]] = typer.Option(None, "--article-id", help="Specific article id(s)."),
+    limit: Optional[int] = typer.Option(None, help="At most this many records this run."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Count the cut records; fetch and change nothing."),
+) -> None:
+    """Re-read official records stored cut at the old 40,000-character limit, in full, and requeue them
+    (long documents are now processed in sections). Downloads go through the polite client; a record keeps
+    its current extraction until the worker replaces it."""
+    from civic_tracker.crawler.reload_long import reload_capped
+
+    async def go():
+        pool = await get_pool()
+        return await reload_capped(pool, platform=platform, article_ids=article_id, limit=limit, dry_run=dry_run,
+                                   progress=lambda m: console.print(f"[dim]{m}[/dim]", markup=True,
+                                                                    highlight=False))
+
+    st = _run(go())
+    for line in st.lines:
+        console.print(line, markup=False, highlight=False)
+    for line in st.failed:
+        console.print(f"FAILED {line}", markup=False, highlight=False)
+    console.print(f"Found {st.found} cut record(s); requeued {st.reloaded}, unchanged {st.unchanged}, "
+                  f"failed {len(st.failed)}" + (" (dry run)" if dry_run else ""))
+
+
 @app.command("import-records")
 def import_records(
     folder: str = typer.Argument(..., help="Folder of PDF / Word files, e.g. a public-records release"),

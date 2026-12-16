@@ -115,11 +115,13 @@ async def insert_article(
             """
             INSERT INTO TB_Article (source_id, url, title, author, published_at, full_text, content_hash,
                                     processing_status, genre, yolo_relevance, triaged_at, doc_meta)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, 'PENDING', %s, 'local', NOW(), %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, 'PENDING', %s,
+                    CASE WHEN %s::text IS NULL THEN NULL ELSE 'local' END,
+                    CASE WHEN %s::text IS NULL THEN NULL ELSE NOW() END, %s)
             ON CONFLICT (url) DO NOTHING
             RETURNING id
             """,
-            (source_id, url, title, author, published_at, full_text, content_hash, genre,
+            (source_id, url, title, author, published_at, full_text, content_hash, genre, genre, genre,
              Jsonb(doc_meta) if doc_meta is not None else None),
         )
     row = await cur.fetchone()
@@ -191,6 +193,15 @@ async def claim_for_reextract(conn: AsyncConnection, article_id: int) -> Optiona
         (article_id,),
     )
     return await cur.fetchone()
+
+
+async def article_has_extraction(conn: AsyncConnection, article_id: int) -> bool:
+    """True when an earlier run already resolved this article (e.g. a record requeued with its full text)."""
+    cur = await conn.execute(
+        """SELECT EXISTS (SELECT 1 FROM TB_Article_Event WHERE article_id = %s)
+               OR EXISTS (SELECT 1 FROM TB_Entity_Event WHERE source_article_id = %s) AS has""",
+        (article_id, article_id))
+    return bool((await cur.fetchone())["has"])
 
 
 async def clear_article_extraction(conn: AsyncConnection, article_id: int) -> None:

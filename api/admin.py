@@ -41,6 +41,13 @@ def api_status():
     }))
 
 
+@admin_bp.route("/api/manual")
+@admin_required
+def api_manual():
+    """Hand-added documents (records releases + "Add articles"), polled by the control center."""
+    return jsonify(_json_safe({"batches": db_admin.manual_documents(worker=db_admin.worker_status())}))
+
+
 @admin_bp.route("/api/jobrun/<int:run_id>")
 @admin_required
 def api_jobrun(run_id: int):

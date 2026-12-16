@@ -547,6 +547,7 @@ async def add_manual_articles(
     source_id: Optional[int] = None,
     pasted: Optional[Dict[str, Any]] = None,
     progress: Optional[Callable[[str], None]] = None,
+    command_id: Optional[int] = None,
 ) -> List[str]:
     """Queue articles an admin picked by hand (admin "Add articles" page, ADD_ARTICLES command).
 
@@ -556,8 +557,12 @@ async def add_manual_articles(
     no section filters apply (the admin chose these pages); triage still runs, so genre is classified.
     `pasted` = {"url", "title", "text", "published_at" (YYYY-MM-DD, optional)}: text copied from the admin's
     own browser (e.g. a subscriber-only page), stored without fetching anything.
-    Returns one result line per URL."""
+    Each stored article is tagged doc_meta.manual = {"command_id", "how": "link"|"pasted"} so the admin control
+    center can track what was added by hand. Returns one result line per URL."""
     report = progress or (lambda _msg: None)
+
+    def tag(how: str) -> Dict[str, Any]:
+        return {"manual": {"command_id": command_id, "how": how}}
     lines: List[str] = []
     async with pool.connection() as conn:
         sources = await repo.list_sources(conn, None, active_only=False)
@@ -580,7 +585,8 @@ async def add_manual_articles(
                 known = not await repo.filter_new_urls(conn, [url])
             new_id = None if known else await _store(
                 pool, st, src, url=url, title=pasted.get("title"), author=pasted.get("author") or None,
-                published_at=pub, text=pasted.get("text") or "", since=None, until=None, backfill=False)
+                published_at=pub, text=pasted.get("text") or "", since=None, until=None, backfill=False,
+                doc_meta=tag("pasted"))
             lines.append(f"{url}: queued as article #{new_id} ({src['name']}, pasted text)" if new_id else
                          f"{url}: {'URL already stored' if known else _store_outcome(CrawlStats(), st)}")
 
@@ -631,7 +637,8 @@ async def add_manual_articles(
                     new_id = await _store(
                         pool, st, src, url=url, title=data.get("title"), author=data.get("author"),
                         published_at=parse_published_at(data.get("date"), cfg.get("timezone", "UTC")),
-                        text=data.get("text") or "", since=None, until=None, backfill=False)
+                        text=data.get("text") or "", since=None, until=None, backfill=False,
+                        doc_meta=tag("link"))
                     lines.append(f"{url}: queued as article #{new_id} ({src['name']})" if new_id else
                                  f"{url}: {_store_outcome(CrawlStats(), st)}")
                 except SourceThrottled as exc:

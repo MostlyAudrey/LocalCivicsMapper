@@ -702,7 +702,8 @@ class Worker:
             crawled_site = any(s is not None and s["is_active"] for s in hit)
             lock = self.crawl_lock if crawled_site else asyncio.Lock()
             async with lock:
-                lines = await add_manual_articles(self.pool, urls, source_id=source_id, pasted=p.get("pasted"))
+                lines = await add_manual_articles(self.pool, urls, source_id=source_id, pasted=p.get("pasted"),
+                                                  command_id=cid)
             queued = sum(" queued as article #" in ln for ln in lines)
             await self._finish(cid, "DONE", f"queued {queued} of {len(lines)}\n" + "\n".join(lines))
         except Exception as exc:  # noqa: BLE001

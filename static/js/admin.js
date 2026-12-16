@@ -71,6 +71,25 @@ $(function () {
   poll();
   setInterval(tickElapsed, 1000);
 
+  // Manually added documents: slower poll; batches the admin opened stay open across refreshes
+  const openBatches = new Set();
+  // "toggle" doesn't bubble (so no jQuery delegation): listen in the capture phase
+  document.addEventListener("toggle", function (e) {
+    if (!e.target.classList || !e.target.classList.contains("manual-batch")) return;
+    const key = e.target.dataset.key;
+    if (e.target.open) openBatches.add(key); else openBatches.delete(key);
+  }, true);
+  function pollManual() {
+    $.get("/admin/api/manual").done(function (data) {
+      (data.batches || []).forEach(function (b) { b.open = openBatches.has(b.key); });
+      const $box = $("#manual-docs");
+      const scroll = $box.find(".overflow-auto").map(function () { return this.scrollTop; }).get();
+      $box.html(admin_manual_compiled(data));
+      $box.find(".overflow-auto").each(function (i) { if (scroll[i]) this.scrollTop = scroll[i]; });
+    }).always(function () { setTimeout(pollManual, 10000); });
+  }
+  pollManual();
+
   // Worker commands (crawl now, stop crawl, stop processing, synthesize bios)
   $(document).on("click", ".cmd-btn", function () {
     const $b = $(this);

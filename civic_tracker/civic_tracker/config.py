@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     LLM_MODEL: str = "deepseek-ai/DeepSeek-V4-Flash"
     LLM_MAX_CONCURRENCY: int = 6
     LLM_TEMPERATURE: float = 0.0
-    LLM_MAX_TOKENS: int = 32000      # reasoning + JSON; server context is 128K
+    LLM_MAX_TOKENS: int = 64000      # reasoning + JSON (output cap); the local model's context is 262K
     LLM_TIMEOUT_SECONDS: float | None = None  # no timeout: slow generations finish; durations go to TB_LLM_Call
     # DeepSeek V4 reasoning mode (chat_template_kwargs.thinking). On: ~12 min/article on 2x DGX Spark
     # but clean fields. Off: ~2-3 min/article, but the model tends to "think" inside JSON strings.

@@ -32,7 +32,8 @@ log = logging.getLogger(__name__)
 
 BLOB_HOST = "civicclerk.blob.core.windows.net"
 DEFAULT_BODIES = ["City Council"]
-MAX_TEXT_CHARS = 40_000
+# Stored text limit (a safety cap only: long documents are processed in sections, pipeline/sections.py)
+MAX_TEXT_CHARS = 2_000_000
 MAX_PDF_BYTES = 150 * 1024 * 1024
 PDF_TIMEOUT = httpx.Timeout(180.0, connect=30.0)
 PAGE_SIZE = 25
@@ -115,7 +116,7 @@ def pdf_pages(data: bytes) -> List[str]:
 
 
 def join_pages(pages: List[str], max_chars: int = MAX_TEXT_CHARS) -> str:
-    text = "\n".join(p.strip() for p in pages if p)
+    text = "\n".join(p.strip() for p in pages if p).replace("\x00", "")  # Postgres text can't hold NUL
     text = re.sub(r"[ \t]+\n", "\n", text)
     return text[:max_chars]
 

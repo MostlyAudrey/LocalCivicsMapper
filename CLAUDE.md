@@ -32,6 +32,10 @@ mapping below. Everything else in the spec (pages, views, salience scoring, Stag
 - The **processor runs continuously**: each free slot atomically claims the **most recently published**
   unparsed article (`PENDING`/`STAGE1_DONE` → `IN_PROGRESS`), runs Stage 1 → 2 → resolver, and loops.
   When the queue is empty it synthesizes Stage 3 bios for eligible dirty entities, then idles.
+- **Long documents** (> 45k chars: staff reports with attachments, packets, long minutes) are stored in full and
+  processed in sections (`civic_tracker/pipeline/sections.py`): split at attachment / agenda-item headings, at most
+  8 sections by value (opening + public comment first, plan sets / technical appendices last), Stage 1 + Stage 2
+  per section in order, results merged into one extraction before the resolver.
 - **Stage 3 eligibility**: an entity gets a bio only with ≥ 3 events, or ≥ 2 events and ≥ 1 affiliation.
 - **Crawling must be gentle** (local papers): all crawler HTTP goes through `civic_tracker/crawler/polite.py`
   (one request at a time per site, ≥ 5 s apart or the site's `Crawl-delay`, honour `Retry-After`, stop a source

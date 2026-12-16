@@ -227,6 +227,10 @@ contractors, grantors and other parties the report describes are "reported". The
 decision: the event is the agenda item coming before the council (e.g. "Woodland City Council considers \
 conditional use permit for ..."), not its outcome, unless the outcome is stated. Do not record council votes \
 that the report does not state.
+- PUBLIC COMMENT in an official record (comment letters, emails, petitions, speakers): each named commenter's \
+own stated position on the item is their own statement - evidence "self", stance SUPPORT or OPPOSE as they \
+state it, quotes only as written. Staff responses to the comments are the department's position, not the \
+commenter's. Unnamed or redacted commenters are not entities.
 Respond with JSON matching the provided schema only."""
 
 
@@ -238,6 +242,7 @@ def build_user_prompt(
     genre: Optional[str] = None,
     jurisdiction: Optional[str] = None,
     record_kind: Optional[str] = None,
+    section: Optional[dict] = None,
 ) -> str:
     pub = published_at.date().isoformat() if published_at else "unknown"
     juris = (f"{jurisdiction} (most likely; bare \"the council\" / \"the commission\" mean {jurisdiction}'s "
@@ -255,9 +260,27 @@ def build_user_prompt(
         f"Article type: {kind}\n"
         f"Article jurisdiction: {juris}\n"
         f"Publication Date (ISO): {pub}\n\n"
+        f"{section_block(section)}"
         f"GLiNER Candidate Entities:\n{cands}\n\n"
         f"Evidence Bundle:\n<<<\n{evidence_bundle}\n>>>"
     )
+
+
+def section_block(section: Optional[dict]) -> str:
+    """Context for one section of a document too long for one request (pipeline/sections.py)."""
+    if not section:
+        return ""
+    out = (f"Document section: {section['number']} of {section['total']} ({section['label']}). The document is "
+           f"too long for one request, so it is sent in sections. Extract only what THIS section's evidence "
+           f"states.\n")
+    if section.get("preamble"):
+        out += ("Document opening (context only: it tells you what the item is and who was present; it was "
+                f"extracted with section 1, do not extract from it again):\n<<<\n{section['preamble']}\n>>>\n")
+    if section.get("earlier_titles"):
+        titles = "\n".join(f"- {t}" for t in section["earlier_titles"])
+        out += ("Events already found in earlier sections (when this section adds to one of them, use exactly "
+                f"the same canonical_title):\n{titles}\n")
+    return out + "\n"
 
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
@@ -461,7 +484,7 @@ class Extractor(Protocol):
     async def extract(
         self, title: str, published_at: Optional[datetime], candidate_entities: List[str], evidence_bundle: str,
         on_call=None, genre: Optional[str] = None, jurisdiction: Optional[str] = None,
-        record_kind: Optional[str] = None,
+        record_kind: Optional[str] = None, section: Optional[dict] = None,
     ) -> ArticleExtractionResult: ...
 
 
@@ -645,8 +668,8 @@ class DeepSeekExtractor:
     async def extract(
         self, title: str, published_at: Optional[datetime], candidate_entities: List[str], evidence_bundle: str,
         on_call=None, genre: Optional[str] = None, jurisdiction: Optional[str] = None,
-        record_kind: Optional[str] = None,
+        record_kind: Optional[str] = None, section: Optional[dict] = None,
     ) -> ArticleExtractionResult:
         prompt = build_user_prompt(title, published_at, candidate_entities, evidence_bundle, genre, jurisdiction,
-                                   record_kind)
+                                   record_kind, section)
         return await self._call(prompt, on_call)
